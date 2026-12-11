@@ -1,5 +1,11 @@
 # Changelog
 
+## [4.3.3] - 2026-12-11
+
+### Fixed
+
+- SMTP/IMAP 调用全部经 `asyncio.to_thread` 收口，不再阻塞事件循环；`IMAP4_SSL`/SMTP 连接与读写显式超时，连接失败或超时按轮询间隔软降级重试（记 warning，不中断轮询）。轮询间隔与超时等行为参数集中于 `EmailAdapter` 类常量。
+
 ## [4.1.0] - 2026-07-08
 
 ### Fixed

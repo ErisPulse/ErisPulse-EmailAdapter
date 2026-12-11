@@ -30,7 +30,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.3.2"
+__version__ = "4.3.3"
 
 # 软依赖的框架最低版本（运行时检测，仅提示不强制）
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
@@ -339,6 +339,18 @@ class EmailAdapter(BaseAdapter):
     _platform = "email"
     AccountConfigClass = EmailAccountConfig
     ConfigClass = EmailGlobalConfig
+
+    # ------------------------------------------------------------------
+    # 行为参数（集中定义；数值变更影响此处列出的调用点）
+    # ------------------------------------------------------------------
+    # 配置缺失时的 IMAP 轮询间隔（秒）：_poll_emails
+    DEFAULT_POLL_INTERVAL = 60
+    # 连续失败告警阈值：_poll_emails 达到该次数记一次 warning 并继续轮询
+    DEFAULT_MAX_RETRIES = 3
+    # SMTP/IMAP 连接与读写超时（秒）：_connect_smtp / _connect_imap
+    DEFAULT_TIMEOUT = 30
+    # 附件 URL 下载超时（秒）：Send._send
+    ATTACHMENT_DOWNLOAD_TIMEOUT = 30
 
     # ==================== Api DSL（最小集） ====================
 
@@ -671,7 +683,7 @@ class EmailAdapter(BaseAdapter):
                     if source.startswith(("http://", "https://")):
                         # 通过 sdk.client.get 下载 URL 内容
                         try:
-                            resp = await client.get(source, timeout=30)
+                            resp = await client.get(source, timeout=adapter.ATTACHMENT_DOWNLOAD_TIMEOUT)
                             if hasattr(resp, "status") and resp.status >= 400:
                                 adapter.logger.warning(
                                     f"下载附件失败，已跳过: {source} (HTTP {resp.status})"
@@ -963,6 +975,13 @@ class EmailAdapter(BaseAdapter):
         return accounts
 
     async def _send_email(self, account_id: str, msg: MIMEMultipart) -> Dict:
+        """通过 SMTP 发送邮件（阻塞调用在线程池执行，失败后重连重试一次）
+
+        :param account_id: [str] 账户名。
+        :param msg: [MIMEMultipart] 待发送邮件对象。
+        :return: [Dict] 发送结果（success / message_id / account 等）。
+        :raises Exception: 重连重试后仍失败时抛出。
+        """
         account = self.accounts[account_id]
         response = {
             "success": False,
@@ -975,16 +994,19 @@ class EmailAdapter(BaseAdapter):
                 await self._connect_smtp(account_id)
 
             smtp = self.smtp_connections[account_id]
-            smtp.send_message(msg)
+            await asyncio.to_thread(smtp.send_message, msg)
             response["success"] = True
             response["message"] = "Email sent successfully"
         except Exception as e:
             self.logger.error(i18n.t("email.smtp_error", error=e, default="SMTP 错误: {error}"))
             # 尝试重新连接
+            old = self.smtp_connections.pop(account_id, None)
+            if old is not None:
+                await asyncio.to_thread(self._quit_smtp, old)
             try:
                 await self._connect_smtp(account_id)
                 smtp = self.smtp_connections[account_id]
-                smtp.send_message(msg)
+                await asyncio.to_thread(smtp.send_message, msg)
                 response["success"] = True
                 response["message"] = "Email sent successfully after reconnect"
             except Exception as retry_error:
@@ -994,7 +1016,72 @@ class EmailAdapter(BaseAdapter):
 
         return response
 
-    async def _connect_smtp(self, account_id: str):
+    @staticmethod
+    def _quit_smtp(smtp: "smtplib.SMTP") -> None:
+        """关闭 SMTP 连接并忽略异常（线程池内执行）
+
+        :param smtp: [smtplib.SMTP] SMTP 连接对象。
+        :return: [None] 无返回值。
+        """
+        try:
+            smtp.quit()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _open_smtp(
+        host: str,
+        port: int,
+        use_ssl: bool,
+        timeout: int,
+        email_addr: str,
+        password: str,
+    ) -> "smtplib.SMTP":
+        """建立 SMTP 连接并登录（阻塞调用，线程池内执行）
+
+        :param host: [str] SMTP 服务器地址。
+        :param port: [int] SMTP 端口。
+        :param use_ssl: [bool] 是否使用 SSL。
+        :param timeout: [int] 连接与读写超时（秒）。
+        :param email_addr: [str] 登录邮箱地址。
+        :param password: [str] 登录密码 / 授权码。
+        :return: [smtplib.SMTP] 已登录的 SMTP 连接。
+        :raises OSError: 连接失败或读写超时。
+        :raises smtplib.SMTPException: 登录失败。
+        """
+        context = ssl.create_default_context()
+        if use_ssl:
+            smtp = smtplib.SMTP_SSL(
+                host=host,
+                port=port,
+                timeout=timeout,
+                context=context,
+            )
+        else:
+            smtp = smtplib.SMTP(
+                host=host,
+                port=port,
+                timeout=timeout,
+            )
+        try:
+            smtp.login(email_addr, password)
+        except Exception:
+            try:
+                smtp.close()
+            except Exception:
+                pass
+            raise
+        return smtp
+
+    async def _connect_smtp(self, account_id: str) -> None:
+        """连接 SMTP 服务器（连接与登录经 asyncio.to_thread 执行）
+
+        :param account_id: [str] 账户名。
+        :return: [None] 无返回值。
+        :raises ValueError: SMTP 服务器或端口未配置。
+        :raises OSError: 连接失败或超时。
+        :raises smtplib.SMTPException: 登录失败。
+        """
         account = self.accounts[account_id]
 
         # 账户级配置优先，缺失时回退到全局配置
@@ -1006,40 +1093,80 @@ class EmailAdapter(BaseAdapter):
         smtp_server = account.smtp_server or (cfg.smtp_server if cfg else None)
         smtp_port = account.smtp_port or (cfg.smtp_port if cfg else None)
         use_ssl = account.ssl if account.ssl is not None else (cfg.ssl if cfg else True)
-        timeout = account.timeout or (cfg.timeout if cfg else 30)
+        timeout = account.timeout or (cfg.timeout if cfg else None) or self.DEFAULT_TIMEOUT
 
         if not smtp_server or not smtp_port:
             raise ValueError(
                 i18n.t("email.smtp_not_configured", name=account_id, default="SMTP 服务器或端口未配置（账户 {name}），请检查全局配置或账户配置")
             )
 
-        if account_id in self.smtp_connections:
-            try:
-                self.smtp_connections[account_id].quit()
-            except Exception:
-                pass
+        old = self.smtp_connections.pop(account_id, None)
+        if old is not None:
+            await asyncio.to_thread(self._quit_smtp, old)
 
-        context = ssl.create_default_context()
-
-        if use_ssl:
-            smtp = smtplib.SMTP_SSL(
-                host=smtp_server,
-                port=smtp_port,
-                timeout=timeout,
-                context=context,
-            )
-        else:
-            smtp = smtplib.SMTP(
-                host=smtp_server,
-                port=smtp_port,
-                timeout=timeout,
-            )
-
-        smtp.login(account.email, account.password)
+        smtp = await asyncio.to_thread(
+            self._open_smtp,
+            smtp_server,
+            smtp_port,
+            use_ssl,
+            timeout,
+            account.email,
+            account.password,
+        )
         self.smtp_connections[account_id] = smtp
 
-    async def _connect_imap(self, account_id: str):
-        """连接 IMAP 服务器"""
+    @staticmethod
+    def _logout_imap(imap: "imaplib.IMAP4_SSL") -> None:
+        """关闭 IMAP 连接并忽略异常（线程池内执行）
+
+        :param imap: [imaplib.IMAP4_SSL] IMAP 连接对象。
+        :return: [None] 无返回值。
+        """
+        try:
+            imap.logout()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _open_imap(
+        host: str,
+        port: int,
+        timeout: int,
+        email_addr: str,
+        password: str,
+    ) -> "imaplib.IMAP4_SSL":
+        """建立 IMAP 连接、登录并选中 INBOX（阻塞调用，线程池内执行）
+
+        :param host: [str] IMAP 服务器地址。
+        :param port: [int] IMAP 端口。
+        :param timeout: [int] 连接与读写超时（秒）。
+        :param email_addr: [str] 登录邮箱地址。
+        :param password: [str] 登录密码 / 授权码。
+        :return: [imaplib.IMAP4_SSL] 已登录并选中 INBOX 的 IMAP 连接。
+        :raises OSError: 连接失败或读写超时。
+        :raises imaplib.IMAP4.error: 登录或选择邮箱失败。
+        """
+        context = ssl.create_default_context()
+        imap = imaplib.IMAP4_SSL(
+            host=host, port=port, ssl_context=context, timeout=timeout
+        )
+        try:
+            imap.login(email_addr, password)
+            imap.select("INBOX")
+        except Exception:
+            EmailAdapter._logout_imap(imap)
+            raise
+        return imap
+
+    async def _connect_imap(self, account_id: str) -> None:
+        """连接 IMAP 服务器（连接、登录与 SELECT 经 asyncio.to_thread 执行）
+
+        :param account_id: [str] 账户名。
+        :return: [None] 无返回值。
+        :raises ValueError: IMAP 服务器或端口未配置。
+        :raises OSError: 连接失败或超时。
+        :raises imaplib.IMAP4.error: 登录或选择邮箱失败。
+        """
         account = self.accounts[account_id]
 
         # 账户级配置优先，缺失时回退到全局配置
@@ -1050,81 +1177,98 @@ class EmailAdapter(BaseAdapter):
 
         imap_server = account.imap_server or (cfg.imap_server if cfg else None)
         imap_port = account.imap_port or (cfg.imap_port if cfg else None)
+        timeout = account.timeout or (cfg.timeout if cfg else None) or self.DEFAULT_TIMEOUT
 
         if not imap_server or not imap_port:
             raise ValueError(
                 i18n.t("email.imap_not_configured", name=account_id, default="IMAP 服务器或端口未配置（账户 {name}），请检查全局配置或账户配置")
             )
 
-        if account_id in self.imap_connections:
-            try:
-                self.imap_connections[account_id].logout()
-            except Exception:
-                pass
+        old = self.imap_connections.pop(account_id, None)
+        if old is not None:
+            await asyncio.to_thread(self._logout_imap, old)
 
-        context = ssl.create_default_context()
-
-        imap = imaplib.IMAP4_SSL(
-            host=imap_server, port=imap_port, ssl_context=context
+        imap = await asyncio.to_thread(
+            self._open_imap,
+            imap_server,
+            imap_port,
+            timeout,
+            account.email,
+            account.password,
         )
-
-        imap.login(account.email, account.password)
-        imap.select("INBOX")
         self.imap_connections[account_id] = imap
 
+    @staticmethod
+    def _fetch_unseen_sync(imap: "imaplib.IMAP4_SSL") -> List[bytes]:
+        """读取未读邮件原始字节（阻塞调用，线程池内执行）
+
+        :param imap: [imaplib.IMAP4_SSL] IMAP 连接对象。
+        :return: [List[bytes]] 未读邮件原始 RFC822 字节列表。
+        """
+        imap.noop()  # 保持连接活跃
+        status, messages = imap.search(None, "UNSEEN")
+        if status != "OK" or not messages or not messages[0]:
+            return []
+        raws = []
+        for num in messages[0].split():
+            status, data = imap.fetch(num, "(RFC822)")
+            if status == "OK" and data and isinstance(data[0], tuple) and len(data[0]) > 1:
+                raws.append(data[0][1])
+        return raws
+
+    async def _drop_imap(self, account_id: str) -> None:
+        """丢弃账户 IMAP 连接（logout 经线程池执行）
+
+        :param account_id: [str] 账户名。
+        :return: [None] 无返回值。
+        """
+        imap = self.imap_connections.pop(account_id, None)
+        if imap is not None:
+            await asyncio.to_thread(self._logout_imap, imap)
+
     async def _poll_emails(self, account_id: str):
-        poll_interval = 60
-        max_retries = 3
+        """IMAP 轮询循环；连接/读取失败按轮询间隔软降级重试，不退出循环
+
+        :param account_id: [str] 账户名。
+        :return: [None] 无返回值；``self._is_running`` 为 False 时退出。
+        """
+        poll_interval = self.DEFAULT_POLL_INTERVAL
+        max_retries = self.DEFAULT_MAX_RETRIES
         try:
             cfg = self.cfg
             poll_interval = (
-                getattr(cfg, "poll_interval", poll_interval) or poll_interval
+                getattr(cfg, "poll_interval", None) or poll_interval
             )
-            max_retries = getattr(cfg, "max_retries", max_retries) or max_retries
+            max_retries = getattr(cfg, "max_retries", None) or max_retries
         except Exception:
             pass
 
+        consecutive_failures = 0
         while self._is_running:
             try:
-                if account_id not in self.imap_connections:
+                imap = self.imap_connections.get(account_id)
+                if imap is None:
                     await self._connect_imap(account_id)
+                    imap = self.imap_connections[account_id]
 
-                imap = self.imap_connections[account_id]
-                imap.noop()  # 保持连接活跃
-
-                # 搜索未读邮件
-                status, messages = imap.search(None, "UNSEEN")
-                if status == "OK" and messages[0]:
-                    for num in messages[0].split():
-                        status, data = imap.fetch(num, "(RFC822)")
-                        if status == "OK":
-                            raw_email = data[0][1]
-                            email_message = email.message_from_bytes(raw_email)
-
-                            # 转换为标准事件并提交
-                            event = self._convert_email_to_event(
-                                email_message, account_id
-                            )
-                            await adapter_mgr.emit(event)
-
-                await asyncio.sleep(poll_interval)
+                # IMAP 读写在线程池执行，事件循环不被阻塞
+                raw_messages = await asyncio.to_thread(self._fetch_unseen_sync, imap)
+                for raw_email in raw_messages:
+                    email_message = email.message_from_bytes(raw_email)
+                    event = self._convert_email_to_event(email_message, account_id)
+                    await adapter_mgr.emit(event)
+                consecutive_failures = 0
             except asyncio.CancelledError:
                 return
             except Exception as e:
-                self.logger.error(i18n.t("email.polling_error", name=account_id, error=e, default="轮询 {name} 出错: {error}"))
-                retries = 0
-                while retries < max_retries:
-                    try:
-                        await self._connect_imap(account_id)
-                        break
-                    except Exception:
-                        retries += 1
-                        if retries >= max_retries:
-                            self.logger.error(
-                                i18n.t("email.reconnect_failed", max=max_retries, default="重连 {max} 次后仍失败")
-                            )
-                            raise
-                        await asyncio.sleep(5)
+                consecutive_failures += 1
+                self.logger.warning(i18n.t("email.polling_error", name=account_id, error=e, default="轮询 {name} 出错: {error}"))
+                await self._drop_imap(account_id)
+                if consecutive_failures == max_retries:
+                    self.logger.warning(
+                        i18n.t("email.reconnect_failed", max=max_retries, default="重连 {max} 次后仍失败")
+                    )
+            await asyncio.sleep(poll_interval)
 
     def _convert_email_to_event(
         self, email_message: email.message.Message, account_id: str
@@ -1299,6 +1443,13 @@ class EmailAdapter(BaseAdapter):
             return int(time.time())
 
     async def call_api(self, endpoint: str, _account_id: str = None, **params):
+        """调用平台 API（send / send_html / send_raw）
+
+        :param endpoint: [str] 动作端点。
+        :param _account_id: [str | None] 账户名（旧参数名，与 ``params["account_id"]`` 双兼容）。
+        :param params: 动作参数（target_type / target_id / content / html / message 等）。
+        :return: [dict] 标准响应或失败响应。
+        """
         # 多账户解析（确保账户存在，未指定时使用默认账户）
                 # 标准字段 account_id 与旧名 _account_id 双兼容（ApiDSL.Using 传标准名）
         account_id = params.pop("account_id", None) or _account_id
@@ -1345,6 +1496,10 @@ class EmailAdapter(BaseAdapter):
             )
 
     async def start(self):
+        """启动适配器：建立 SMTP 连接并启动各账户 IMAP 轮询任务
+
+        :return: [None] 无返回值；无启用账户时直接返回。
+        """
         if not self.enabled_accounts:
             self.logger.warning(i18n.t("email.no_enabled_accounts", default="没有找到任何启用的 Email 账户配置"))
             return
@@ -1378,6 +1533,10 @@ class EmailAdapter(BaseAdapter):
         )
 
     async def shutdown(self):
+        """关闭适配器：取消轮询任务并关闭全部 SMTP/IMAP 连接
+
+        :return: [None] 无返回值。
+        """
         self._is_running = False
 
         # 取消所有轮询任务
@@ -1388,20 +1547,14 @@ class EmailAdapter(BaseAdapter):
             await asyncio.gather(*self.poll_tasks.values(), return_exceptions=True)
         self.poll_tasks.clear()
 
-        # 关闭所有 SMTP 连接
+        # 关闭所有 SMTP 连接（阻塞调用在线程池执行）
         for account_id, smtp in self.smtp_connections.items():
-            try:
-                smtp.quit()
-            except Exception:
-                pass
+            await asyncio.to_thread(self._quit_smtp, smtp)
         self.smtp_connections.clear()
 
-        # 关闭所有 IMAP 连接
+        # 关闭所有 IMAP 连接（阻塞调用在线程池执行）
         for account_id, imap in self.imap_connections.items():
-            try:
-                imap.logout()
-            except Exception:
-                pass
+            await asyncio.to_thread(self._logout_imap, imap)
         self.imap_connections.clear()
 
         # 对每个账户 emit disconnect

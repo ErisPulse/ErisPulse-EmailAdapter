@@ -9,3 +9,6 @@ wheels/
 # Virtual environments
 .venv
 tests/config.toml
+
+# Runtime config created by framework when running inside repo root
+config/
