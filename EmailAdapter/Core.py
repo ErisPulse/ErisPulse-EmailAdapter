@@ -24,6 +24,7 @@ from ErisPulse.Core.Bases.adapter import BaseAdapter
 from ErisPulse.Core.Bases import BaseConfig, BotAccountConfig
 from ErisPulse.Core.Bases.config_schema import dict_to_dataclass
 from ErisPulse.Core.config import config as config_mgr
+from ErisPulse.Core.Event import unregister_platform_event_methods
 from ErisPulse.Core.i18n import i18n
 
 try:

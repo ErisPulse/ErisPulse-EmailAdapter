@@ -28,7 +28,7 @@ async def handle_incoming_emails(event):
             return
         sdk.logger.info(f"收到新邮件: {event}")
 
-        sdk.logger.info(f"\n收到新邮件:")
+        sdk.logger.info("\n收到新邮件:")
         sdk.logger.info(f"发件人: {event['email_raw']['from']}")
         sdk.logger.info(f"主题: {event['email_raw']['subject']}")
         sdk.logger.info(f"时间: {event['email_raw']['date']}")
