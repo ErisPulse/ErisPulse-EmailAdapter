@@ -3,6 +3,7 @@ import base64
 import email
 import html as _html
 import imaplib
+import logging
 import mimetypes
 import re
 import smtplib
@@ -30,7 +31,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.3.4"
+__version__ = "4.3.5"
 
 # 软依赖的框架最低版本（运行时检测，仅提示不强制）
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
@@ -784,7 +785,9 @@ class EmailAdapter(BaseAdapter):
             from importlib.metadata import version as _pkg_version
 
             raw = _pkg_version("ErisPulse")
-        except Exception:
+        except Exception as e:
+            # 框架版本不可读（源码运行/未安装元数据）时跳过检测
+            self._get_logger().debug(f"框架版本检测跳过(无法读取版本): {e}")
             return
         try:
             if self._parse_version(raw) < MIN_FRAMEWORK_VERSION:
@@ -794,8 +797,9 @@ class EmailAdapter(BaseAdapter):
                     "（spawn_background 等特性），"
                     "部分功能可能不可用，建议升级框架"
                 )
-        except Exception:
-            pass
+        except Exception as e:
+            # 版本号解析失败不阻断加载
+            self._get_logger().debug(f"框架版本解析失败(跳过比较): {raw!r}: {e}")
 
     def _register_i18n(self):
         """注册配置字段与日志消息的 i18n 翻译"""
@@ -838,8 +842,9 @@ class EmailAdapter(BaseAdapter):
                 "email.group.imap": "IMAP",
                 "email.group.smtp": "SMTP",
             }, domain="email")
-        except Exception:
-            pass
+        except Exception as e:
+            # i18n 注册失败时文案走 i18n.t 的 default 兜底（软降级）
+            self._get_logger().debug(f"i18n en 注册失败(使用兜底文案): {e}")
 
         zh_CN = {
             "email.config_migrated": "已迁移旧版 [EmailAdapter.global] 配置到 [EmailAdapter]",
@@ -882,8 +887,9 @@ class EmailAdapter(BaseAdapter):
         try:
             i18n.register("zh-CN", zh_CN, domain="email")
             i18n.register("en", en, domain="email")
-        except Exception:
-            pass
+        except Exception as e:
+            # i18n 注册失败时文案走 i18n.t 的 default 兜底（软降级）
+            self._get_logger().debug(f"i18n zh-CN/en 注册失败(使用兜底文案): {e}")
 
     def _get_config_key(self) -> str:
         return "EmailAdapter"
@@ -947,8 +953,9 @@ class EmailAdapter(BaseAdapter):
                     "timeout",
                 ):
                     global_defaults[k] = getattr(cfg, k, None)
-        except Exception:
-            pass
+        except Exception as e:
+            # 全局默认值不可读时仅使用账户级配置（软降级）
+            self.logger.debug(f"读取全局默认配置失败(仅用账户级配置): {e}")
 
         accounts = {}
         for name, account_data in data.items():
@@ -1018,15 +1025,16 @@ class EmailAdapter(BaseAdapter):
 
     @staticmethod
     def _quit_smtp(smtp: "smtplib.SMTP") -> None:
-        """关闭 SMTP 连接并忽略异常（线程池内执行）
+        """关闭 SMTP 连接（线程池内执行）；关闭失败记 debug 不抛出
 
         :param smtp: [smtplib.SMTP] SMTP 连接对象。
         :return: [None] 无返回值。
         """
         try:
             smtp.quit()
-        except Exception:
-            pass
+        except Exception as e:
+            # 关闭失败不阻塞清理（best-effort），debug 留痕
+            logging.getLogger(__name__).debug(f"关闭 SMTP 连接失败(忽略): {e}")
 
     @staticmethod
     def _open_smtp(
@@ -1068,8 +1076,9 @@ class EmailAdapter(BaseAdapter):
         except Exception:
             try:
                 smtp.close()
-            except Exception:
-                pass
+            except Exception as close_err:
+                # 登录失败后的连接释放属 best-effort 清理，原始异常继续上抛
+                logging.getLogger(__name__).debug(f"登录失败后关闭 SMTP 连接失败(忽略): {close_err}")
             raise
         return smtp
 
@@ -1117,15 +1126,16 @@ class EmailAdapter(BaseAdapter):
 
     @staticmethod
     def _logout_imap(imap: "imaplib.IMAP4_SSL") -> None:
-        """关闭 IMAP 连接并忽略异常（线程池内执行）
+        """关闭 IMAP 连接（线程池内执行）；关闭失败记 debug 不抛出
 
         :param imap: [imaplib.IMAP4_SSL] IMAP 连接对象。
         :return: [None] 无返回值。
         """
         try:
             imap.logout()
-        except Exception:
-            pass
+        except Exception as e:
+            # 关闭失败不阻塞清理（best-effort），debug 留痕
+            logging.getLogger(__name__).debug(f"关闭 IMAP 连接失败(忽略): {e}")
 
     @staticmethod
     def _open_imap(
@@ -1240,8 +1250,9 @@ class EmailAdapter(BaseAdapter):
                 getattr(cfg, "poll_interval", None) or poll_interval
             )
             max_retries = getattr(cfg, "max_retries", None) or max_retries
-        except Exception:
-            pass
+        except Exception as e:
+            # 配置不可读时使用类默认轮询间隔与重试次数
+            self.logger.debug(f"读取轮询配置失败(使用默认值): {e}")
 
         consecutive_failures = 0
         while self._is_running:
@@ -1552,8 +1563,9 @@ class EmailAdapter(BaseAdapter):
                 )
             try:
                 await self.emit_meta("connect", account.email)
-            except Exception:
-                pass
+            except Exception as e:
+                # connect meta 事件发送失败不阻塞启动（软降级）
+                self.logger.warning(f"账户 {account_name} 发送 connect meta 失败(软降级): {e}")
 
         # 启动轮询任务（仅对配置了 IMAP 的账户）
         for account_name, account in self.enabled_accounts.items():
@@ -1597,12 +1609,14 @@ class EmailAdapter(BaseAdapter):
         for account_name, account in self.enabled_accounts.items():
             try:
                 await self.emit_meta("disconnect", account.email)
-            except Exception:
-                pass
+            except Exception as e:
+                # 关闭期 disconnect meta 事件发送失败不阻塞清理
+                self.logger.debug(f"账户 {account_name} 关闭时发送 disconnect meta 失败(忽略): {e}")
 
         try:
             unregister_platform_event_methods("email")
-        except Exception:
-            pass
+        except Exception as e:
+            # 关闭期平台事件方法注销属 best-effort 清理
+            self.logger.debug(f"注销平台事件方法失败(忽略): {e}")
 
         self.logger.info(i18n.t("email.adapter_shutdown", default="Email 适配器已关闭"))
