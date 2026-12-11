@@ -2,6 +2,10 @@
 
 ## [4.3.6] - 2026-12-11
 
+### Added
+
+- Declare `min_sdk_version = "2.7.1"`: ErisPulse below this version fails loading with a clear error and skips this adapter.
+
 ### Fixed
 
 - 显式限定包发现（`[tool.setuptools.packages.find]` 仅含 `EmailAdapter*`）：测试运行产生的临时目录不再被误打包导致构建失败；发行内容与模块路径不变。
