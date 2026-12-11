@@ -30,7 +30,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.3.3"
+__version__ = "4.3.4"
 
 # 软依赖的框架最低版本（运行时检测，仅提示不强制）
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
@@ -1278,8 +1278,11 @@ class EmailAdapter(BaseAdapter):
 
         遵循 ErisPulse 适配器标准化转换规范：
         - user_id 为纯邮箱地址，user_nickname 为发件人显示名
-        - message 为标准 OB12 消息段（text + file）
-        - email_raw 保留完整原始数据（向后兼容）
+        - message 为标准 OB12 消息段（text + file + image）
+        - disposition=attachment 部件转 file 段，disposition=inline 的
+          image/* 部件转 image 段；媒体段 data.file 为原始 bytes，
+          data.name 为文件名，data.size 为字节数
+        - email_raw 与顶层 attachments 保留完整原始数据（向后兼容）
         """
         from email.utils import parseaddr
 
@@ -1322,6 +1325,7 @@ class EmailAdapter(BaseAdapter):
         text_content = ""
         html_content = ""
         attachments = []
+        inline_images = []
 
         for part in email_message.walk():
             content_type = part.get_content_type()
@@ -1329,14 +1333,32 @@ class EmailAdapter(BaseAdapter):
 
             if "attachment" in content_disposition:
                 filename = part.get_filename()
-                if filename:
+                payload = part.get_payload(decode=True)
+                if filename and payload is not None:
                     filename = decode_header(filename)
                     attachments.append(
                         {
                             "filename": filename,
                             "content_type": content_type,
-                            "size": len(part.get_payload(decode=True)),
-                            "data": part.get_payload(decode=True),
+                            "size": len(payload),
+                            "data": payload,
+                        }
+                    )
+            elif "inline" in content_disposition and content_type.startswith("image/"):
+                payload = part.get_payload(decode=True)
+                if payload is not None:
+                    filename = part.get_filename()
+                    filename = (
+                        decode_header(filename)
+                        if filename
+                        else f"inline.{content_type.split('/', 1)[1]}"
+                    )
+                    inline_images.append(
+                        {
+                            "filename": filename,
+                            "content_type": content_type,
+                            "size": len(payload),
+                            "data": payload,
                         }
                     )
             elif content_type == "text/plain":
@@ -1378,15 +1400,29 @@ class EmailAdapter(BaseAdapter):
                     {"type": "text", "data": {"text": simple_text}}
                 )
 
-        # 附件转为 OB12 file 消息段
+        # 附件转为 OB12 file 消息段（data.file 为原始 bytes）
         for att in attachments:
             message_segments.append(
                 {
                     "type": "file",
                     "data": {
-                        "file_id": att["filename"],
+                        "file": att["data"],
+                        "name": att["filename"],
                         "file_name": att["filename"],
                         "size": att["size"],
+                    },
+                }
+            )
+
+        # inline 图片转为 OB12 image 消息段（data.file 为原始 bytes）
+        for img in inline_images:
+            message_segments.append(
+                {
+                    "type": "image",
+                    "data": {
+                        "file": img["data"],
+                        "name": img["filename"],
+                        "size": img["size"],
                     },
                 }
             )

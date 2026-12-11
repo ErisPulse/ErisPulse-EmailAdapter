@@ -169,9 +169,10 @@ await mail.Send.Using("default").To("private", "to@example.com").Text("内容")
 
 1. 邮件事件均为 `message` 类型，`detail_type` 固定为 `private`
 2. `user_id` 为发件人**纯邮箱地址**，`user_nickname` 为发件人显示名
-3. `message` 消息段为标准 OB12 格式（text 段 + file 段）
-4. 邮件主题通过 `email_subject` 扩展字段获取
-5. 完整原始数据保留在 `email_raw` 字段中
+3. `message` 消息段为标准 OB12 格式（text 段 + file 段 + image 段）；`disposition=attachment` 部件转 `file` 段，`disposition=inline` 的 `image/*` 部件转 `image` 段，非图片 inline 部件不转段
+4. 媒体段 `data.file` 为原始 bytes，`data.name` 为文件名，`data.size` 为字节数；`file` 段另保留 `data.file_name`（向后兼容）；无平台 `file_id`，字节经 `event.get_files()` / `event.get_file()` 直取
+5. 邮件主题通过 `email_subject` 扩展字段获取
+6. 完整原始数据保留在 `email_raw` 字段中
 
 ### 新邮件事件（email_new）
 
@@ -203,6 +204,8 @@ await mail.Send.Using("default").To("private", "to@example.com").Text("内容")
 
 ### 带附件的邮件
 
+`data.file` 为原始 bytes（下例以占位符表示）：
+
 ```json
 {
   "message": [
@@ -215,9 +218,35 @@ await mail.Send.Using("default").To("private", "to@example.com").Text("内容")
     {
       "type": "file",
       "data": {
-        "file_id": "document.pdf",
+        "file": "<bytes>",
+        "name": "document.pdf",
         "file_name": "document.pdf",
         "size": 102400
+      }
+    }
+  ]
+}
+```
+
+### 内嵌图片的邮件
+
+`disposition=inline` 的 `image/*` 部件转 `image` 段；无文件名时回退为 `inline.<子类型>`：
+
+```json
+{
+  "message": [
+    {
+      "type": "text",
+      "data": {
+        "text": "见图"
+      }
+    },
+    {
+      "type": "image",
+      "data": {
+        "file": "<bytes>",
+        "name": "logo.png",
+        "size": 20480
       }
     }
   ]
@@ -274,7 +303,8 @@ await mail.Send.Using("default").To("private", "to@example.com").Text("内容")
     {
       "type": "file",
       "data": {
-        "file_id": "document.pdf",
+        "file": "<bytes>",
+        "name": "document.pdf",
         "file_name": "document.pdf",
         "size": 102400
       }
@@ -355,10 +385,10 @@ async def handle_email(event):
     raw = event.get("email_raw", {})
     html = raw.get("html_content", "")
     
-    # 处理附件
+    # 处理附件（data.file 为原始 bytes；也可经 event.get_files() 直取）
     for seg in event.get("message", []):
-        if seg["type"] == "file":
-            filename = seg["data"]["file_name"]
+        if seg["type"] in ("file", "image"):
+            filename = seg["data"]["name"]
             size = seg["data"]["size"]
     
     # 回复邮件

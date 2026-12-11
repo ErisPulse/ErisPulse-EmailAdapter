@@ -1,5 +1,11 @@
 # Changelog
 
+## [4.3.4] - 2026-12-11
+
+### Fixed
+
+- 入站附件/内嵌图片成段携带原始字节：`file`/`image` 段 `data.file` 为 bytes、`data.name` 为文件名（去掉以文件名冒充的 `file_id`），`event.get_files()` 可直取内容；`disposition=inline` 的 `image/*` 部件转 `image` 段（无文件名时回退 `inline.<子类型>`），非图片 inline 不转段；`file` 段保留 `file_name`/`size`，顶层 `attachments` 与 `email_raw` 不变。
+
 ## [4.3.3] - 2026-12-11
 
 ### Fixed
