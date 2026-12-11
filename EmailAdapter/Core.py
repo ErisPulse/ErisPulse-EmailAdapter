@@ -338,6 +338,8 @@ EmailAccountConfig._schema_meta = {
 class EmailAdapter(BaseAdapter):
     """Email 邮件适配器（多账户管理，基于 stdlib smtplib/imaplib 实现）"""
 
+    min_sdk_version = "2.7.1"
+
     _platform = "email"
     AccountConfigClass = EmailAccountConfig
     ConfigClass = EmailGlobalConfig
