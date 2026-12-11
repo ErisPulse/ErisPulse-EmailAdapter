@@ -1,6 +1,7 @@
 name: CI / 持续集成
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
