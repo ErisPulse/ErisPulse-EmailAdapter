@@ -906,7 +906,7 @@ class EmailAdapter(BaseAdapter):
             for k, v in old_global.items():
                 data.setdefault(k, v)
             config_mgr.setConfig(key, data, immediate=True)
-            self.logger.info(i18n.t("email.config_migrated", default="已迁移旧版 [EmailAdapter.global] 配置到 [EmailAdapter]"))
+            self._get_logger().info(i18n.t("email.config_migrated", default="已迁移旧版 [EmailAdapter.global] 配置到 [EmailAdapter]"))
         return super()._load_config()
 
     def _load_accounts(self) -> dict:
@@ -918,7 +918,7 @@ class EmailAdapter(BaseAdapter):
             # 兼容旧格式：直接放在 EmailAdapter 下的 email/password
             old_config = config_mgr.getConfig("EmailAdapter")
             if old_config and ("email" in old_config or "accounts" not in old_config):
-                self.logger.warning(
+                self._get_logger().warning(
                     i18n.t("email.old_config_detected", default="检测到旧格式配置，建议迁移到 EmailAdapter.accounts 下")
                 )
                 data = {
@@ -929,7 +929,7 @@ class EmailAdapter(BaseAdapter):
                     }
                 }
             else:
-                self.logger.info(i18n.t("email.no_config_found", default="未找到配置文件，创建默认账户配置"))
+                self._get_logger().info(i18n.t("email.no_config_found", default="未找到配置文件，创建默认账户配置"))
                 data = {
                     "default": {
                         "email": "user@example.com",
@@ -940,7 +940,7 @@ class EmailAdapter(BaseAdapter):
                 try:
                     config_mgr.setConfig(key, data)
                 except Exception as e:
-                    self.logger.error(i18n.t("email.save_default_failed", error=e, default="保存默认账户配置失败: {error}"))
+                    self._get_logger().error(i18n.t("email.save_default_failed", error=e, default="保存默认账户配置失败: {error}"))
 
         # 全局默认值（来自 ConfigClass 实例，实时读取）
         global_defaults = {}
@@ -958,7 +958,7 @@ class EmailAdapter(BaseAdapter):
                     global_defaults[k] = getattr(cfg, k, None)
         except Exception as e:
             # 全局默认值不可读时仅使用账户级配置（软降级）
-            self.logger.debug(f"读取全局默认配置失败(仅用账户级配置): {e}")
+            self._get_logger().debug(f"读取全局默认配置失败(仅用账户级配置): {e}")
 
         accounts = {}
         for name, account_data in data.items():
@@ -974,14 +974,14 @@ class EmailAdapter(BaseAdapter):
             merged.update({k: v for k, v in account_data.items() if k != "server" and v is not None and v != ""})
 
             if not merged.get("email") or not merged.get("password"):
-                self.logger.error(i18n.t("email.account_missing_credentials", name=name, default="账户 {name} 缺少 email 或 password 配置，已跳过"))
+                self._get_logger().error(i18n.t("email.account_missing_credentials", name=name, default="账户 {name} 缺少 email 或 password 配置，已跳过"))
                 continue
 
             instance = dict_to_dataclass(EmailAccountConfig, merged)
             instance.name = name
             accounts[name] = instance
 
-        self.logger.info(i18n.t("email.accounts_loaded", count=len(accounts), default="Email 适配器初始化完成，共加载 {count} 个账户"))
+        self._get_logger().info(i18n.t("email.accounts_loaded", count=len(accounts), default="Email 适配器初始化完成，共加载 {count} 个账户"))
         return accounts
 
     async def _send_email(self, account_id: str, msg: MIMEMultipart) -> Dict:
